@@ -1,18 +1,17 @@
-﻿
-using System.Security.Cryptography;
-using Application.Mapeadores;
-using Application.Mapeadores.CatalogoComponentesCurriculares;
+﻿using Application.Mapeadores.CatalogoComponentesCurriculares;
 using Application.Validacao;
 using BNCC.Sync.Agente;
-using Domain.Mensagens;
+using BNCC.Sync.Extracao;
+using BNCC.Sync.Fonte;
+using BNCC.Sync.Validacao;
 using DotNetEnv;
 using Infrastructure.Gemini;
 using Infrastructure.Ollama;
-using Infrastructure.Json.Models;
 using Infrastructure.Persistence;
 using Infrastructure.RabbitMq;
 using Microsoft.EntityFrameworkCore;
-using Newtonsoft.Json;
+using System.Text.Json;
+using Infrastructure.Json.Models;
 
 Env.Load();
 
@@ -24,10 +23,13 @@ const string urlPdf =
 const string pastaDados =
     "/home/danilo/Área de trabalho/Backup/SGED/SGED/data/bncc";
 
+var pastaParciais = Path.Combine(pastaDados, "parciais");
+
 Directory.CreateDirectory(pastaDados);
 
+Directory.CreateDirectory(pastaParciais);
+
 var caminhoPdf = Path.Combine(pastaDados, "bncc.pdf");
-var caminhoJsonFinal = Path.Combine(pastaDados, "current.json");
 
 using var cts = new CancellationTokenSource();
 var cancellationToken = cts.Token;
@@ -44,10 +46,48 @@ var opcoesDb = new DbContextOptionsBuilder<BnccSyncDbContext>()
 var fabricaDb = new BnccSyncDbContextFactory(opcoesDb);
 var controle = new ControleProcessamentoBncc(fabricaDb);
 
-await BaixarPdfSeNecessarioAsync(
+using var httpClient = new HttpClient
+{
+    Timeout = TimeSpan.FromMinutes(5)
+};
+
+var fonteBncc = new FonteBnccService(httpClient);
+
+var preparacao = await fonteBncc.PrepararAtualizacaoAsync(
     urlPdf,
     caminhoPdf,
     cancellationToken);
+
+try
+{
+    if (preparacao.HouveAlteracao)
+    {
+        Console.WriteLine(
+            "Nova versão da fonte BNCC identificada.");
+
+        await controle.ReiniciarAsync(
+            preparacao.TotalPaginas,
+            paginasPorLote,
+            cancellationToken);
+
+        fonteBncc.ConfirmarAtualizacao(
+            preparacao,
+            caminhoPdf);
+
+        Console.WriteLine(
+            "Fonte atualizada e controle de processamento reiniciado.");
+    }
+    else
+    {
+        Console.WriteLine(
+            "A fonte BNCC não sofreu alterações.");
+    }
+}
+finally
+{
+    fonteBncc.DescartarPreparacao(preparacao);
+}
+
 
 var agenteOllama = new AgenteBncc(
     new OllamaOptions());
@@ -59,23 +99,17 @@ var agente = new AgenteBnccComFallback(
     agenteOllama,
     agenteGemini);
 
+
+var mapeadorFonte = new MapeadorFonteBncc();
+var consolidador = new ConsolidadorResultadoBncc();
+
 using var processador = new ProcessadorBncc(
     caminhoPdf,
-    pastaDados,
+    pastaParciais,
+    mapeadorFonte,
+    consolidador,
     agente);
 
-await controle.InicializarAsync(
-    processador.TotalPaginas,
-    paginasPorLote,
-    cancellationToken);
-
-await RetomarControleAsync(
-    fabricaDb,
-    cancellationToken);
-
-var estadoInicial = await controle.ObterAsync(cancellationToken)
-    ?? throw new InvalidOperationException(
-        "Não foi possível obter o controle do processamento.");
 
 var rabbitOptions = new RabbitMqOptions
 {
@@ -93,257 +127,133 @@ var rabbitOptions = new RabbitMqOptions
     Queue = Environment.GetEnvironmentVariable("RABBITMQ_QUEUE") ?? "bncc.extracao"
 };
 
-await using var rabbit = await RabbitMqConnection.CreateAsync(
-    rabbitOptions,
+var extrator = new ExtratorBnccService(
+    processador,
+    controle,
+    rabbitOptions);
+
+await extrator.ExtrairAsync(
+    paginasPorLote,
     cancellationToken);
 
-await using var canalPublicacao = await rabbit.CreateChannelAsync(
-    rabbitOptions.Queue,
-    cancellationToken);
+Console.WriteLine("Etapa de extração finalizada.");
 
-await using var canalConsumo = await rabbit.CreateChannelAsync(
-    rabbitOptions.Queue,
-    cancellationToken);
-
-var publicador = new RabbitMqPublisher(
-    canalPublicacao,
-    rabbitOptions.Queue);
-
-async Task FinalizarAsync(CancellationToken ct)
+var sourceBncc = new Source
 {
-    var estado = await controle.ObterAsync(ct)
-        ?? throw new InvalidOperationException(
-            "Controle não encontrado durante a finalização.");
+    Name = "BNCC",
+    Document = "Base Nacional Comum Curricular",
+    Version = "versao-final",
+    File = Path.GetFileName(caminhoPdf)
+};
 
-    if (estado.Status != "Concluido")
-        throw new InvalidOperationException(
-            $"O processamento ainda não foi concluído. Status: {estado.Status}.");
+var validadorEstruturalParcial = new ValidadorEstruturalBncc(
+    SchemaExtracaoBncc.Criar());
 
-    var resultados = JsonConvert.DeserializeObject<List<Root>>(
-        estado.ResultadoJson ?? "[]") ?? [];
+var validadorEstruturalFinal = new ValidadorEstruturalBncc();
 
-    if (resultados.Count == 0)
-        throw new InvalidOperationException(
-            "Não existem resultados persistidos para gerar o JSON final.");
+var consolidadorArquivos = new ConsolidadorArquivosBncc(
+    validadorEstruturalParcial,
+    sourceBncc);
+
+var catalogoComponentesCurriculares = new CatalogoComponentesCurriculares();
+
+var validadorBncc = new ValidadorBncc(
+    catalogoComponentesCurriculares);
+
+var validadorArquivos = new ValidadorArquivosBnccService(
+    consolidadorArquivos,
+    validadorBncc);
+
+var resultadoValidacao = await validadorArquivos.ValidarAsync(
+    pastaParciais,
+    cancellationToken: cancellationToken);
+
+if (!resultadoValidacao.Valido)
+{
+    Console.WriteLine("A validação da BNCC encontrou inconsistências.");
+
+    foreach (var validacao in resultadoValidacao.Consolidacao.Validacoes)
+        foreach (var erro in validacao.Erros)
+            Console.WriteLine(
+                $"[ESTRUTURAL] {validacao.Arquivo} | " +
+                $"{erro.Localizacao} | {erro.Regra}: {erro.Mensagem}");
+
+    if (resultadoValidacao.ValidacaoSemantica is not null)
+        foreach (var ocorrencia in resultadoValidacao.ValidacaoSemantica.Ocorrencias)
+            Console.WriteLine(
+                $"[SEMÂNTICA] {ocorrencia.Localizacao} | " +
+                $"{ocorrencia.Tipo}: {ocorrencia.Mensagem}");
     
-    var documento = resultados[0];
 
-    documento.Curriculum = resultados
-        .SelectMany(r => r.Curriculum ?? [])
-        .ToList();
-    
-    var catalogo = new CatalogoComponentesCurriculares();
-    var validador = new ValidadorBncc(catalogo);
+    throw new InvalidOperationException(
+        "A validação dos arquivos BNCC não foi concluída com sucesso.");
+}
 
-    Console.WriteLine("Iniciando validação estrutural da BNCC...");
+Console.WriteLine("Validação estrutural e semântica finalizada com sucesso.");
 
-    var resultadoValidacao = validador.Validar(documento);
 
-    if (!resultadoValidacao.Valido)
-    {
-        Console.Error.WriteLine(
-            $"A validação encontrou {resultadoValidacao.Ocorrencias.Count} ocorrência(s):");
+var documentoConsolidado =
+    resultadoValidacao.Consolidacao.Documento
+    ?? throw new InvalidOperationException(
+        "O documento consolidado não foi encontrado.");
 
-        foreach (var ocorrencia in resultadoValidacao.Ocorrencias)
+var mapeadorBncc = new MapeadorBncc();
+
+var documentoFinal = mapeadorBncc.Mapear(
+    documentoConsolidado);
+
+var caminhoCurrent = Path.Combine(
+    pastaDados,
+    "current.json");
+
+var caminhoTemporario = Path.Combine(
+    pastaDados,
+    "current.tmp.json");
+
+try
+{
+    var jsonFinal = documentoFinal.ToJsonString(
+        new JsonSerializerOptions
         {
-            Console.Error.WriteLine(
-                $"[{ocorrencia.Tipo}] " +
-                $"Código: {ocorrencia.Codigo ?? "N/A"} | " +
-                $"Localização: {ocorrencia.Localizacao} | " +
-                $"Detalhe: {ocorrencia.Mensagem}");
-        }
-
-        throw new InvalidOperationException(
-            "A BNCC não passou na validação estrutural. " +
-            "O processamento não será finalizado.");
-    }
-
-    Console.WriteLine("Validação estrutural concluída com sucesso.");
-
-    var mapeador = new MapeadorBncc(catalogo);
-    var resultadoMapeamento = mapeador.Mapear(documento);
-
-    Console.WriteLine(
-        $"Mapeamento concluído: " +
-        $"{resultadoMapeamento.ComponentesCurriculares.Count} componentes, " +
-        $"{resultadoMapeamento.UnidadesTematicas.Count} unidades temáticas, " +
-        $"{resultadoMapeamento.ObjetosConhecimento.Count} objetos de conhecimento e " +
-        $"{resultadoMapeamento.Habilidades.Count} habilidades.");
-
-    var jsonFinal = JsonConvert.SerializeObject(
-        documento,
-        Formatting.Indented);
-    
-    var caminhoTemporario = caminhoJsonFinal + ".tmp";
+            WriteIndented = true
+        });
 
     await File.WriteAllTextAsync(
         caminhoTemporario,
         jsonFinal,
-        cancellationToken: ct);
+        cancellationToken);
+
+    var validacaoFinal = await validadorEstruturalFinal.ValidarAsync(
+        caminhoTemporario,
+        cancellationToken);
+
+    if (!validacaoFinal.Valido)
+    {
+        Console.WriteLine(
+            "O JSON final apresentou inconsistências estruturais.");
+
+        foreach (var erro in validacaoFinal.Erros)
+        {
+            Console.WriteLine(
+                $"[JSON FINAL] {erro.Localizacao} | " +
+                $"{erro.Regra}: {erro.Mensagem}");
+        }
+
+        throw new InvalidOperationException(
+            "O documento final não passou na validação estrutural.");
+    }
 
     File.Move(
         caminhoTemporario,
-        caminhoJsonFinal,
+        caminhoCurrent,
         overwrite: true);
 
-    await controle.ExcluirControleAsync(ct);
-
-    Console.WriteLine($"JSON final salvo em: {caminhoJsonFinal}");
-    Console.WriteLine("Processamento BNCC concluído.");
-}
-
-if (estadoInicial.Status == "Concluido")
-{
-    await FinalizarAsync(cancellationToken);
-    return;
-}
-
-async Task ProcessarLoteAsync(
-    int paginaInicial,
-    int paginaFinal,
-    CancellationToken ct)
-{
-    var resultado = await processador.ProcessarLoteAsync(
-        paginaInicial,
-        paginaFinal,
-        ct);
-
-    await controle.RegistrarLoteAsync(
-        paginaInicial,
-        paginaFinal,
-        resultado,
-        processador.TotalPaginas,
-        paginasPorLote,
-        ct);
-
     Console.WriteLine(
-        $"Lote {paginaInicial}-{paginaFinal} persistido no PostgreSQL.");
+        $"Documento BNCC gerado e validado: {caminhoCurrent}");
 }
-
-var estadoAtual = await controle.ObterAsync(cancellationToken)
-    ?? throw new InvalidOperationException(
-        "Controle não encontrado antes do início do consumo.");
-
-await publicador.PublicarAsync(
-    new ExtrairLoteBncc(
-        estadoAtual.PaginaInicial,
-        estadoAtual.PaginaFinal),
-    cancellationToken);
-
-var consumidor = new RabbitMqConsumer(
-    canalConsumo,
-    rabbitOptions.Queue,
-    controle,
-    ProcessarLoteAsync,
-    publicador,
-    paginasPorLote,
-    FinalizarAsync);
-
-Console.WriteLine(
-    $"Iniciando processamento do lote " +
-    $"{estadoAtual.PaginaInicial}-{estadoAtual.PaginaFinal}.");
-
-await consumidor.ConsumirAsync(cancellationToken);
-
-static async Task BaixarPdfSeNecessarioAsync(
-    string url,
-    string caminhoPdf,
-    CancellationToken cancellationToken)
+finally
 {
-    using var http = new HttpClient
-    {
-        Timeout = TimeSpan.FromMinutes(5)
-    };
-
-    var caminhoTemporario = caminhoPdf + ".download";
-
-    try
-    {
-        using var resposta = await http.GetAsync(
-            url,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-
-        resposta.EnsureSuccessStatusCode();
-
-        await using (var origem = await resposta.Content.ReadAsStreamAsync(
-                         cancellationToken))
-        await using (var destino = File.Create(caminhoTemporario))
-        {
-            await origem.CopyToAsync(destino, cancellationToken);
-        }
-
-        if (File.Exists(caminhoPdf))
-        {
-            var hashAtual = await CalcularSha256Async(
-                caminhoPdf,
-                cancellationToken);
-
-            var hashNovo = await CalcularSha256Async(
-                caminhoTemporario,
-                cancellationToken);
-
-            if (string.Equals(
-                    hashAtual,
-                    hashNovo,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                Console.WriteLine("O PDF BNCC não sofreu alterações.");
-                return;
-            }
-            
-            throw new InvalidOperationException(
-                "O PDF oficial mudou em relação ao arquivo local. " +
-                "A atualização foi interrompida para não misturar " +
-                "resultados de versões diferentes. É necessário reiniciar " +
-                "o processamento e o controle de forma coordenada.");
-        }
-
-        File.Move(caminhoTemporario, caminhoPdf);
-        Console.WriteLine("PDF BNCC baixado e salvo localmente.");
-    }
-    finally
-    {
-        if (File.Exists(caminhoTemporario))
-            File.Delete(caminhoTemporario);
-    }
+    if (File.Exists(caminhoTemporario))
+        File.Delete(caminhoTemporario);
 }
 
-static async Task<string> CalcularSha256Async(
-    string caminho,
-    CancellationToken cancellationToken)
-{
-    await using var stream = File.OpenRead(caminho);
-    var hash = await SHA256.HashDataAsync(stream, cancellationToken);
-
-    return Convert.ToHexString(hash);
-}
-
-static async Task RetomarControleAsync(
-    IDbContextFactory<BnccSyncDbContext> fabricaDb,
-    CancellationToken cancellationToken)
-{
-    await using var db = await fabricaDb.CreateDbContextAsync(
-        cancellationToken);
-
-    var estado = await db.Processamentos
-        .OrderBy(x => x.Id)
-        .FirstOrDefaultAsync(cancellationToken);
-
-    if (estado is null || estado.Status == "Concluido")
-        return;
-
-    if (estado.Status is "AguardandoCota" or "Erro")
-    {
-        estado.Status = "Processando";
-        estado.Erro = null;
-    }
-
-    // Reduz o intervalo pendente para uma única página.
-    estado.PaginaFinal = estado.PaginaInicial;
-
-    await db.SaveChangesAsync(cancellationToken);
-
-    Console.WriteLine(
-        $"Retomando da página {estado.PaginaInicial}.");
-}

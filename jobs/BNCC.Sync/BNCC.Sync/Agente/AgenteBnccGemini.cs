@@ -9,8 +9,6 @@ namespace BNCC.Sync.Agente;
 
 public sealed class AgenteBnccGemini : IAgenteBncc
 {
-    private const int MinCaracteresUteis = 300;
-
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true
@@ -47,14 +45,6 @@ public sealed class AgenteBnccGemini : IAgenteBncc
                 "O conteúdo da BNCC não pode ser vazio.",
                 nameof(conteudoFonte));
 
-        if (conteudoFonte.Trim().Length < MinCaracteresUteis)
-        {
-            Console.WriteLine(
-                "Conteúdo insuficiente. Nenhuma chamada ao Gemini será realizada.");
-
-            return new Root { Curriculum = [] };
-        }
-
         var prompt = $"""
             Extraia os dados curriculares do conteúdo abaixo.
 
@@ -63,6 +53,12 @@ public sealed class AgenteBnccGemini : IAgenteBncc
 
             Não invente informações e preserve os códigos,
             as descrições e a hierarquia presentes na fonte.
+
+            Não retorne a propriedade "source".
+            Os metadados da fonte serão preenchidos
+            posteriormente pela aplicação.
+
+            Retorne somente JSON válido.
 
             CONTEÚDO DA FONTE:
 
@@ -74,7 +70,7 @@ public sealed class AgenteBnccGemini : IAgenteBncc
             Temperature = 0,
             MaxOutputTokens = 16384,
             ResponseMimeType = "application/json",
-            ResponseJsonSchema = SchemaBncc.Criar(),
+            ResponseJsonSchema = SchemaExtracaoBncc.Criar(),
             SystemInstruction = new Content
             {
                 Parts =

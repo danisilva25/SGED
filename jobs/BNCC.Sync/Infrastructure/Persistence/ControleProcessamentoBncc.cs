@@ -51,18 +51,6 @@ public sealed class ControleProcessamentoBncc(
             .FirstOrDefaultAsync(cancellationToken);
     }
 
-    public async Task<bool> LoteJaConcluidoAsync(
-        int paginaInicial,
-        CancellationToken cancellationToken = default)
-    {
-        var controle = await ObterAsync(cancellationToken);
-        
-        if (controle is null)
-            return false;
-        
-        return paginaInicial < controle.PaginaInicial;
-    }
-
     public async Task RegistrarLoteAsync(
         int paginaInicial,
         int paginaFinal,
@@ -159,5 +147,80 @@ public sealed class ControleProcessamentoBncc(
 
         db.Processamentos.Remove(controle);
         await db.SaveChangesAsync(cancellationToken);
+    }
+    
+    
+    public async Task ReiniciarAsync(
+        int totalPaginas,
+        int paginasPorLote,
+        CancellationToken cancellationToken = default)
+    {
+        if (totalPaginas < 1 || paginasPorLote < 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(totalPaginas),
+                "O total de páginas e o tamanho do lote devem ser positivos.");
+        }
+
+        await using var db = await contextFactory.CreateDbContextAsync(
+            cancellationToken);
+
+        var controle = await db.Processamentos
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (controle is null)
+        {
+            controle = new BnccProcessamentoControle();
+            db.Processamentos.Add(controle);
+        }
+
+        controle.PaginaInicial = 1;
+        controle.PaginaFinal = Math.Min(paginasPorLote, totalPaginas);
+        controle.Status = "Processando";
+        controle.ResultadoJson = "[]";
+        controle.Erro = null;
+
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
+    
+    
+    public async Task RetomarAsync(
+        int totalPaginas,
+        int paginasPorLote,
+        CancellationToken cancellationToken = default)
+    {
+        if (totalPaginas < 1 || paginasPorLote < 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(totalPaginas),
+                "O total de páginas e o tamanho do lote devem ser positivos.");
+        }
+
+        await using var db = await contextFactory.CreateDbContextAsync(
+            cancellationToken);
+
+        var controle = await db.Processamentos
+                           .FirstOrDefaultAsync(cancellationToken)
+                       ?? throw new InvalidOperationException(
+                           "Controle do processamento não encontrado.");
+
+        if (controle.Status == "Concluido")
+            return;
+
+        if (controle.Status is not ("AguardandoCota" or "Erro"))
+            return;
+
+        controle.Status = "Processando";
+        controle.Erro = null;
+
+        controle.PaginaFinal = Math.Min(
+            controle.PaginaInicial + paginasPorLote - 1,
+            totalPaginas);
+
+        await db.SaveChangesAsync(cancellationToken);
+
+        Console.WriteLine(
+            $"Retomando processamento da página {controle.PaginaInicial}.");
     }
 }

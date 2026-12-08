@@ -20,14 +20,19 @@ public sealed class CatalogoComponentesCurriculares
         };
 
     public bool Possui(string nome)
-        => Siglas.ContainsKey(nome);
+    {
+        return !string.IsNullOrWhiteSpace(nome) &&
+               Siglas.ContainsKey(nome.Trim());
+    }
 
     public string Obter(string nome)
     {
-        if (!Siglas.TryGetValue(nome, out var sigla))
+        if (!Possui(nome))
+        {
             throw new InvalidOperationException(
                 $"Componente curricular sem sigla cadastrada: {nome}");
+        }
 
-        return sigla;
+        return Siglas[nome.Trim()];
     }
 }

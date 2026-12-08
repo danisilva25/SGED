@@ -1,3 +1,4 @@
+
 using System.Text;
 using System.Text.Json;
 using Domain.Mensagens;
@@ -12,9 +13,7 @@ public sealed class RabbitMqConsumer(
     string queue,
     ControleProcessamentoBncc controle,
     Func<int, int, CancellationToken, Task> processarLote,
-    RabbitMqPublisher publicador,
-    int paginasPorLote,
-    Func<CancellationToken, Task> finalizarAsync)
+    RabbitMqPublisher publicador)
 {
     public async Task ConsumirAsync(
         CancellationToken cancellationToken = default)
@@ -28,6 +27,9 @@ public sealed class RabbitMqConsumer(
         var falha = new TaskCompletionSource<Exception>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
+        var conclusao = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
         var consumidor = new AsyncEventingBasicConsumer(channel);
 
         consumidor.ReceivedAsync += async (_, evento) =>
@@ -37,32 +39,26 @@ public sealed class RabbitMqConsumer(
                 var json = Encoding.UTF8.GetString(evento.Body.Span);
 
                 var mensagem = JsonSerializer.Deserialize<ExtrairLoteBncc>(json)
-                               ?? throw new InvalidOperationException(
-                                   "Mensagem RabbitMQ inválida.");
+                    ?? throw new InvalidOperationException(
+                        "Mensagem RabbitMQ inválida.");
 
                 var estado = await controle.ObterAsync(cancellationToken)
-                             ?? throw new InvalidOperationException(
-                                 "Controle de processamento não encontrado.");
-
-                if (mensagem.PaginaInicial < estado.PaginaInicial)
-                {
-                    Console.WriteLine(
-                        $"Lote {mensagem.PaginaInicial}-{mensagem.PaginaFinal} " +
-                        "já concluído. " +
-                        "Ignorando reentrega.");
-
-                    await channel.BasicAckAsync(
-                        evento.DeliveryTag,
-                        multiple: false,
-                        cancellationToken);
-
-                    return;
-                }
+                    ?? throw new InvalidOperationException(
+                        "Controle de processamento não encontrado.");
 
                 if (estado.Status == "Concluido")
                 {
-                    await finalizarAsync(cancellationToken);
+                    await channel.BasicAckAsync(
+                        evento.DeliveryTag,
+                        multiple: false,
+                        cancellationToken);
 
+                    conclusao.TrySetResult();
+                    return;
+                }
+
+                if (mensagem.PaginaInicial < estado.PaginaInicial)
+                {
                     await channel.BasicAckAsync(
                         evento.DeliveryTag,
                         multiple: false,
@@ -70,17 +66,10 @@ public sealed class RabbitMqConsumer(
 
                     return;
                 }
-
 
                 if (mensagem.PaginaInicial != estado.PaginaInicial ||
                     mensagem.PaginaFinal != estado.PaginaFinal)
                 {
-                    Console.WriteLine(
-                        $"Mensagem antiga ou divergente: " +
-                        $"{mensagem.PaginaInicial}-{mensagem.PaginaFinal}. " +
-                        $"O PostgreSQL espera " +
-                        $"{estado.PaginaInicial}-{estado.PaginaFinal}.");
-
                     await publicador.PublicarAsync(
                         new ExtrairLoteBncc(
                             estado.PaginaInicial,
@@ -92,10 +81,6 @@ public sealed class RabbitMqConsumer(
                         multiple: false,
                         cancellationToken);
 
-                    Console.WriteLine(
-                        $"Intervalo correto {estado.PaginaInicial}-" +
-                        $"{estado.PaginaFinal} republicado.");
-
                     return;
                 }
 
@@ -104,19 +89,27 @@ public sealed class RabbitMqConsumer(
                     mensagem.PaginaFinal,
                     cancellationToken);
 
-                var estadoAtualizado =
-                    await controle.ObterAsync(cancellationToken)
+                var estadoAtualizado = await controle.ObterAsync(
+                    cancellationToken)
                     ?? throw new InvalidOperationException(
                         "Controle desapareceu após processar o lote.");
 
                 if (estadoAtualizado.Status == "Concluido")
-                    await finalizarAsync(cancellationToken);
-                else
-                    await publicador.PublicarAsync(
-                        new ExtrairLoteBncc(
-                            estadoAtualizado.PaginaInicial,
-                            estadoAtualizado.PaginaFinal),
+                {
+                    await channel.BasicAckAsync(
+                        evento.DeliveryTag,
+                        multiple: false,
                         cancellationToken);
+
+                    conclusao.TrySetResult();
+                    return;
+                }
+
+                await publicador.PublicarAsync(
+                    new ExtrairLoteBncc(
+                        estadoAtualizado.PaginaInicial,
+                        estadoAtualizado.PaginaFinal),
+                    cancellationToken);
 
                 await channel.BasicAckAsync(
                     evento.DeliveryTag,
@@ -180,15 +173,24 @@ public sealed class RabbitMqConsumer(
             Timeout.Infinite,
             cancellationToken);
 
-        var concluido = await Task.WhenAny(
+        var tarefaConcluida = await Task.WhenAny(
             esperaCancelamento,
-            falha.Task);
+            falha.Task,
+            conclusao.Task);
 
-        if (concluido == falha.Task)
+        if (tarefaConcluida == falha.Task)
+        {
             throw new InvalidOperationException(
                 "O consumo foi interrompido após uma falha. " +
                 "O lote pendente foi preservado no controle de processamento.",
                 await falha.Task);
+        }
+
+        if (tarefaConcluida == conclusao.Task)
+        {
+            Console.WriteLine("Extração das páginas concluída.");
+            return;
+        }
 
         await esperaCancelamento;
     }

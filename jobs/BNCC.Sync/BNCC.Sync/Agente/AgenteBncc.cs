@@ -1,3 +1,4 @@
+
 using System.Net.Http.Json;
 using System.Text.Json;
 using BNCC.Sync.Agente;
@@ -8,11 +9,9 @@ namespace BNCC.Sync.Agente;
 
 public sealed class AgenteBncc(OllamaOptions options) : IAgenteBncc
 {
-    private const int MinCaracteresUteis = 300;
-
     private static readonly HttpClient HttpClient = new()
     {
-        Timeout = TimeSpan.FromMinutes(240)
+        Timeout = TimeSpan.FromMinutes(60)
     };
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -31,26 +30,17 @@ public sealed class AgenteBncc(OllamaOptions options) : IAgenteBncc
                 nameof(conteudoFonte));
         }
 
-        if (conteudoFonte.Trim().Length < MinCaracteresUteis)
-        {
-            Console.WriteLine(
-                $"Lote com apenas {conteudoFonte.Trim().Length} caracteres. " +
-                "Nenhuma chamada ao Ollama será realizada.");
-
-            return new Root { Curriculum = [] };
-        }
-
         var request = new
         {
             model = options.Model,
             stream = false,
             think = false,
-            format = SchemaBncc.Criar(),
+            format = SchemaExtracaoBncc.Criar(),
             options = new
             {
                 temperature = 0,
                 num_predict = 8192,
-                num_ctx = 16384
+                num_ctx = 8192
             },
             messages = new[]
             {
@@ -70,6 +60,12 @@ public sealed class AgenteBncc(OllamaOptions options) : IAgenteBncc
 
                                Não invente informações e preserve os códigos,
                                as descrições e a hierarquia presentes na fonte.
+
+                               Não retorne a propriedade "source".
+                               Os metadados da fonte serão preenchidos
+                               posteriormente pela aplicação.
+
+                               Retorne somente JSON válido.
 
                                CONTEÚDO DA FONTE:
 

@@ -6,5 +6,18 @@ public enum TipoOcorrenciaBncc
     CodigoDuplicado,
     CodigoDesconhecido,
     DescricaoDivergente,
-    HabilidadeAusente
+    HabilidadeAusente,
+    CurriculumVazio,
+    EtapaAusente,
+    AreaConhecimentoAusente,
+    ComponenteCurricularAusente,
+    ComponenteCurricularDesconhecido,
+    EstruturaVazia,
+    NomeEstruturaVazio,
+    ObjetosConhecimentoVazios,
+    NomeObjetoConhecimentoVazio,
+    HabilidadesVazias,
+    DescricaoVazia,
+    FonteAusente,
+    PaginaFonteInvalida
 }
