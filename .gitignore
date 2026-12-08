@@ -89,6 +89,8 @@ secrets.json
 *.env
 .env
 .env.local
+# Arquivos parciais da extração BNCC
+data/bncc/parciais/
 
 ## ---------------------------
 ## Docker
